@@ -1,0 +1,163 @@
+#!/bin/bash
+
+# Configurações
+API_KEY=$FOOTBALL_TOKEN
+BASE_URL="https://api.football-data.org/v4"
+COMPETITION="WC"
+
+# Cores Semânticas
+GREEN=$'\e[0;32m'
+YELLOW=$'\e[1;33m'
+RED=$'\e[0;31m'
+CYAN=$'\e[1;36m'
+NC=$'\e[0m' # No Color
+
+# --- DEPENDÊNCIAS E HELPERS (DEFINIDOS NO TOPO) ---
+
+fetch_data() {
+    if ! command -v jq &> /dev/null || ! command -v curl &> /dev/null; then
+        echo "Erro: curl e jq são necessários."
+        exit 1
+    fi
+    local endpoint=$1
+    curl -s -H "X-Auth-Token: $API_KEY" "$BASE_URL/$endpoint"
+}
+
+JQ_COLORS='
+    def group_color:
+        (ascii_upcase | sub("GROUP_";"") | sub("GRUPO ";"") | .[0:1]) as $l |
+        if $l == "A" or $l == "C" or $l == "E" or $l == "G" or $l == "I" or $l == "K" then $G
+        else $Y end;
+    
+    def color_stat(val; good; neutral; bad):
+        if (val | tonumber) > 0 then good
+        elif (val | tonumber) == 0 then neutral
+        else bad end;
+'
+
+# 1. Jogos de Hoje
+show_today() {
+    echo -e "${GREEN}=== JOGOS DE HOJE - COPA DO MUNDO 2026 (Horário de SP) ===${NC}"
+    local ontem=$(TZ="America/Sao_Paulo" date -d "yesterday" +%Y-%m-%d)
+    local amanha=$(TZ="America/Sao_Paulo" date -d "tomorrow" +%Y-%m-%d)
+    local hoje_sp=$(TZ="America/Sao_Paulo" date +%Y-%m-%d)
+    local offset=$(TZ="America/Sao_Paulo" date +%z | awk '{h=substr($1,2,2); m=substr($1,4,2); s=(h*3600+m*60); if(substr($1,1,1)=="-") s=-s; print s}')
+    
+    fetch_data "competitions/$COMPETITION/matches?dateFrom=$ontem&dateTo=$amanha" | jq -r \
+        --arg G "$GREEN" --arg Y "$YELLOW" --arg R "$RED" --arg CYAN "$CYAN" \
+        --arg nc "$NC" --arg hoje "$hoje_sp" --arg offset "$offset" "$JQ_COLORS"'
+        def format_status: 
+            if . == "IN_PLAY" then ($G + "AO VIVO" + $nc)
+            elif . == "PAUSED" then ($Y + "INTERVALO" + $nc)
+            elif . == "TIMED" or . == "SCHEDULED" then ($Y + "AGENDADO" + $nc)
+            elif . == "FINISHED" then ($R + "FINALIZADO" + $nc)
+            else . end;
+        .matches[] | 
+        (.utcDate | fromdate + ($offset | tonumber)) as $local_ts |
+        ($local_ts | strftime("%Y-%m-%d")) as $match_date |
+        select(.homeTeam.name != null and $match_date == $hoje) |
+        (.group // "" | group_color) as $gc |
+        "[\(.status | format_status)] (\($gc)\(.group // "Mata-Mata" | sub("GROUP_"; "Grupo "))\($nc)): \($CYAN)\(.homeTeam.name)\($nc) \(.score.fullTime.home // 0) x \(.score.fullTime.away // 0) \($CYAN)\(.awayTeam.name)\($nc) (\($local_ts | strftime("%H:%M")))"
+    '
+}
+
+# 2. Classificação de um Grupo
+show_standings() {
+    local group=$1
+    if [ -z "$group" ]; then
+        echo "Uso: $0 --tabela [GRUPO] (ex: A, B, C...)"
+        return
+    fi
+    
+    local g_color=$(echo "GROUP_$group" | jq -r --arg G "$GREEN" --arg Y "$YELLOW" "$JQ_COLORS . | group_color")
+    
+    echo -e "${g_color}=== CLASSIFICAÇÃO GRUPO $group ===${NC}"
+    echo -e "Pos | Time                | Pts | J  | ${GREEN}V${NC}  | ${YELLOW}E${NC}  | ${RED}D${NC}  | GP | GC | SG"
+    echo "-------------------------------------------------------------------"
+    
+    fetch_data "competitions/$COMPETITION/standings" | jq -r \
+        --arg G "$GREEN" --arg Y "$YELLOW" --arg R "$RED" --arg CYAN "$CYAN" \
+        --arg GROUP "$group" --arg gc "$g_color" --arg nc "$NC" "$JQ_COLORS"'
+        def rpad(n): . + (" " * (n - length));
+        def lpad(n): (" " * (n - (. | tostring | length))) + (. | tostring);
+        .standings[] | select(.group | contains($GROUP)) | .table[] |
+        "\(.position | lpad(3)) | \($CYAN)\(.team.name | rpad(20))\($nc) | \(color_stat(.points; $G; $nc; $R) + (.points | lpad(3)) + $nc) | \(.playedGames | lpad(2)) | \($G + (.won | lpad(2)) + $nc) | \($Y + (.draw | lpad(2)) + $nc) | \($R + (.lost | lpad(2)) + $nc) | \(.goalsFor | lpad(2)) | \(.goalsAgainst | lpad(2)) | \(color_stat(.goalDifference; $G; $nc; $R) + (.goalDifference | lpad(2)) + $nc)"
+    '
+    echo -e "\n${YELLOW}Legenda:${NC}"
+    echo "Pts: Pontos | J: Jogos | ${GREEN}V: Vitórias${NC} | ${YELLOW}E: Empates${NC} | ${RED}D: Derrotas${NC}"
+    echo "GP: Gols Pró | GC: Gols Contra | SG: Saldo de Gols"
+}
+
+# 3. Próximos Jogos (Próximos 7 dias)
+show_upcoming() {
+    echo -e "${GREEN}=== PRÓXIMOS JOGOS - COPA DO MUNDO 2026 (Horário de SP) ===${NC}"
+    local amanha=$(TZ="America/Sao_Paulo" date -d "tomorrow" +%Y-%m-%d)
+    local sete_dias=$(TZ="America/Sao_Paulo" date -d "7 days" +%Y-%m-%d)
+    local offset=$(TZ="America/Sao_Paulo" date +%z | awk '{h=substr($1,2,2); m=substr($1,4,2); s=(h*3600+m*60); if(substr($1,1,1)=="-") s=-s; print s}')
+
+    fetch_data "competitions/$COMPETITION/matches?dateFrom=$amanha&dateTo=$sete_dias" | jq -r \
+        --arg G "$GREEN" --arg Y "$YELLOW" --arg R "$RED" --arg CYAN "$CYAN" \
+        --arg nc "$NC" --arg offset "$offset" "$JQ_COLORS"'
+        .matches[] | 
+        select(.homeTeam.name != null) |
+        (.utcDate | fromdate + ($offset | tonumber)) as $local_ts |
+        (.group // "" | group_color) as $gc |
+        "\($local_ts | strftime("%d/%m %H:%M")) | (\($gc)\(.group // "Mata-Mata" | sub("GROUP_"; "Grupo "))\($nc)): \($CYAN)\(.homeTeam.name)\($nc) x \($CYAN)\(.awayTeam.name)\($nc)"
+    ' | sed "s/^/${YELLOW}▶ ${NC}/"
+}
+
+# 4. Resultados (Últimos 7 dias)
+show_results() {
+    echo -e "${GREEN}=== RESULTADOS - COPA DO MUNDO 2026 (Horário de SP) ===${NC}"
+    local hoje_sp=$(TZ="America/Sao_Paulo" date +%Y-%m-%d)
+    local sete_dias_atras=$(TZ="America/Sao_Paulo" date -d "7 days ago" +%Y-%m-%d)
+    local offset=$(TZ="America/Sao_Paulo" date +%z | awk '{h=substr($1,2,2); m=substr($1,4,2); s=(h*3600+m*60); if(substr($1,1,1)=="-") s=-s; print s}')
+
+    fetch_data "competitions/$COMPETITION/matches?dateFrom=$sete_dias_atras&dateTo=$hoje_sp&status=FINISHED" | jq -r \
+        --arg G "$GREEN" --arg Y "$YELLOW" --arg R "$RED" --arg CYAN "$CYAN" \
+        --arg nc "$NC" --arg offset "$offset" "$JQ_COLORS"'
+        .matches[] | 
+        (.utcDate | fromdate + ($offset | tonumber)) as $local_ts |
+        (.group // "" | group_color) as $gc |
+        "\($local_ts | strftime("%d/%m")) | (\($gc)\(.group // "Mata-Mata" | sub("GROUP_"; "Grupo "))\($nc)): \($CYAN)\(.homeTeam.name)\($nc) \(.score.fullTime.home) x \(.score.fullTime.away) \($CYAN)\(.awayTeam.name)\($nc)"
+    ' | sed "s/^/${GREEN}✔ ${NC}/"
+}
+
+# 5. Listar todos os times e seus grupos
+show_all_teams() {
+    echo -e "${GREEN}=== ONDE ESTÁ CADA TIME (GRUPOS A-L) ===${NC}"
+    fetch_data "competitions/$COMPETITION/standings" | jq -r \
+        --arg G "$GREEN" --arg Y "$YELLOW" --arg R "$RED" --arg CYAN "$CYAN" \
+        --arg nc "$NC" "$JQ_COLORS"'
+        def rpad(n): . + (" " * (n - length));
+        .standings[] | .group as $g | ($g | group_color) as $gc | 
+        (.table[] | "\($gc)\($g | sub("GROUP_"; "Grupo ") | rpad(9))\($nc) | \($CYAN)\(.team.name)\($nc)"), ""
+    '
+}
+
+# 6. Artilharia
+show_scorers() {
+    echo -e "${YELLOW}=== ARTILHARIA (TOP 10) ===${NC}"
+    fetch_data "competitions/$COMPETITION/scorers" | jq -r '
+        .scorers[] | "\(.player.name) (\(.team.name)): \(.goals) gols"
+    '
+}
+
+# Menu de comandos
+case "$1" in
+    --hoje) show_today ;;
+    --proximos) show_upcoming ;;
+    --resultados) show_results ;;
+    --tabela) show_standings "$2" ;;
+    --artilharia) show_scorers ;;
+    --times) show_all_teams ;;
+    *)
+        echo "Comandos disponíveis:"
+        echo "  --hoje          Mostra os jogos de hoje (agendados e ao vivo)"
+        echo "  --proximos      Mostra os jogos dos próximos 7 dias"
+        echo "  --resultados    Mostra os resultados dos últimos 7 dias"
+        echo "  --tabela [G]    Mostra a tabela do grupo G (A até L)"
+        echo "  --times         Lista todos os times e seus respectivos grupos"
+        echo "  --artilharia    Mostra os principais goleadores"
+        ;;
+esac
